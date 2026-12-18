@@ -32,7 +32,15 @@ function normalizeFixture(item) {
     league: item?.league?.name || item?.name || "Football",
     home: homeObj?.name || item?.name?.split(" vs ")?.[0] || "Home",
     away: awayObj?.name || item?.name?.split(" vs ")?.[1] || "Away",
-    kickoff: item?.starting_at || null,
+    kickoff: (() => {
+  const raw = item?.starting_at;
+  if (!raw) return null;
+  const iso = String(raw).includes("T") ? String(raw) : String(raw).replace(" ", "T") + "Z";
+  const d = new Date(iso);
+  return Number.isNaN(d.getTime()) ? null : d.toISOString();
+})(),
+kickoffLabel: item?.starting_at || null,
+
     status: hasOfficialLineup ? "XI_READY" : "WAITING_XI",
     hasOfficialLineup,
     lineupCount: startingXI.length || lineups.length,
