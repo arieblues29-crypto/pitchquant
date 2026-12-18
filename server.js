@@ -1,145 +1,171 @@
-// PitchQuant Terminal — Opsi 3 Backend Proxy (Node.js + Express)
-// PENTING: Periksa dokumentasi resmi penyedia API (API-Football v3 & The Odds API v4)
-// untuk path endpoint terbaru, dukungan bookmaker Pinnacle, dan cakupan liga kecil.
-
-require('dotenv').config();
-const express = require('express');
-const cors = require('cors');
-const fs = require('fs');
-const path = require('path');
+import express from "express";
+import cors from "cors";
 
 const app = express();
-const PORT = process.env.PORT || 3001;
-const SNAPSHOT_FILE = path.join(__dirname, 'opening_odds.json');
+const PORT = process.env.PORT || 8080;
 
-// CORS whitelist agar frontend Anda aman mengakses backend ini
-app.use(cors({
-  origin: process.env.ALLOWED_ORIGIN ? process.env.ALLOWED_ORIGIN.split(',') : '*',
-  allowedHeaders: ['Content-Type', 'Authorization', 'X-App-Token']
-}));
+app.use(cors());
 app.use(express.json());
 
-// Opsional middleware proteksi token aplikasi
-function authGuard(req, res, next) {
-  const requiredToken = process.env.APP_ACCESS_TOKEN;
-  if (!requiredToken) return next();
-  const headerToken = (req.headers['x-app-token'] || req.headers['authorization'] || '').replace(/^Bearer\s+/i, '');
-  if (headerToken !== requiredToken) {
-    return res.status(401).json({ error: 'Unauthorized: Token aplikasi tidak valid.' });
+const API_KEY =
+  process.env.SPORTMING_API_KEY ||
+  process.env.FOOTBALL_API_KEY ||
+  process.env.API_KEY ||
+  "";
+
+const BASE_URL = (
+  process.env.SPORTMING_BASE_URL || "https://api.sportming.com"
+).replace(/\/+$/, "");
+
+const FIXTURES_PATH = process.env.SPORTMING_FIXTURES_PATH || "/fixtures";
+const AUTH_HEADER = process.env.SPORTMING_AUTH_HEADER || "x-api-key";
+const AUTH_PREFIX = process.env.SPORTMING_AUTH_PREFIX || "";
+
+function buildAuthHeaders() {
+  const headers = { Accept: "application/json" };
+  if (!API_KEY) return headers;
+
+  if (AUTH_HEADER.toLowerCase() === "authorization") {
+    headers.Authorization = AUTH_PREFIX
+      ? `${AUTH_PREFIX} ${API_KEY}`
+      : `Bearer ${API_KEY}`;
+  } else {
+    headers[AUTH_HEADER] = AUTH_PREFIX ? `${AUTH_PREFIX} ${API_KEY}` : API_KEY;
   }
-  next();
+  return headers;
 }
 
-// In-memory TTL cache untuk menghemat kuota API berbayar
-const cache = new Map();
-function getCache(key) {
-  const item = cache.get(key);
-  if (!item || Date.now() > item.exp) return null;
-  return item.data;
-}
-function setCache(key, data, ttlMs = 60_000) {
-  cache.set(key, { data, exp: Date.now() + ttlMs });
+function extractList(payload) {
+  if (Array.isArray(payload)) return payload;
+  if (Array.isArray(payload?.data)) return payload.data;
+  if (Array.isArray(payload?.fixtures)) return payload.fixtures;
+  if (Array.isArray(payload?.response)) return payload.response;
+  if (Array.isArray(payload?.events)) return payload.events;
+  return [];
 }
 
-// Penyimpanan otomatis snapshot Opening Odds di server
-function loadOpeningSnapshots() {
-  try { return JSON.parse(fs.readFileSync(SNAPSHOT_FILE, 'utf8')); }
-  catch { return {}; }
-}
-function saveOpeningSnapshot(matchId, marketObj) {
-  const all = loadOpeningSnapshots();
-  if (!all[matchId]) {
-    all[matchId] = { recordedAt: new Date().toISOString(), market: marketObj };
-    fs.writeFileSync(SNAPSHOT_FILE, JSON.stringify(all, null, 2));
-  }
-  return all[matchId];
+function normalizeFixture(item, index) {
+  const home =
+    item?.homeTeam?.name ||
+    item?.teams?.home?.name ||
+    item?.home_team ||
+    item?.home ||
+    "Home";
+  const away =
+    item?.awayTeam?.name ||
+    item?.teams?.away?.name ||
+    item?.away_team ||
+    item?.away ||
+    "Away";
+  const league =
+    item?.league?.name || item?.competition?.name || item?.league || "League";
+  const kickoff =
+    item?.kickoff ||
+    item?.date ||
+    item?.fixture?.date ||
+    item?.start_time ||
+    null;
+
+  const lineups = item?.lineups || item?.starting_xi || null;
+  const hasOfficialLineup = Boolean(
+    Array.isArray(lineups) ? lineups.length >= 2 : lineups && Object.keys(lineups).length >= 2
+  );
+
+  return {
+    id: String(item?.id ?? item?.fixture?.id ?? `match-${index}`),
+    league,
+    home,
+    away,
+    kickoff,
+    status: hasOfficialLineup ? "XI_READY" : "WAITING_XI",
+    hasOfficialLineup,
+    raw: item,
+  };
 }
 
-// Health check
-app.get('/api/health', (req, res) => {
+app.get("/", (req, res) => {
   res.json({
-    ok: true,
-    service: 'PitchQuant Backend Proxy',
-    timeWIB: new Intl.DateTimeFormat('id-ID', { timeZone: 'Asia/Jakarta', dateStyle: 'short', timeStyle: 'medium' }).format(new Date()),
-    apiFootballConfigured: Boolean(process.env.API_FOOTBALL_KEY),
-    oddsApiConfigured: Boolean(process.env.ODDS_API_KEY)
+    service: "pitchquant-backend",
+    status: "ok",
+    endpoints: ["/api/health", "/api/fixtures?date=YYYY-MM-DD"],
   });
 });
 
-// Daftar pertandingan per tanggal (YYYY-MM-DD)
-app.get('/api/fixtures', authGuard, async (req, res) => {
-  const date = req.query.date || new Date().toISOString().slice(0, 10);
-  const cacheKey = `fixtures:${date}`;
-  const cached = getCache(cacheKey);
-  if (cached) return res.json(cached);
-
-  try {
-    // Contoh adapter API-Football v3 (cek path terbaru di dokumentasi resmi)
-    const r = await fetch(`https://v3.football.api-sports.io/fixtures?date=${encodeURIComponent(date)}&timezone=Asia/Jakarta`, {
-      headers: { 'x-apisports-key': process.env.API_FOOTBALL_KEY || '' }
-    });
-    const raw = await r.json();
-    const fixtures = (raw.response || []).map(item => ({
-      id: String(item.fixture.id),
-      homeTeam: item.teams.home.name,
-      awayTeam: item.teams.away.name,
-      league: item.league.name,
-      kickoffIso: item.fixture.date,
-      lineupStatus: 'PENDING', // Diverifikasi per match di endpoint /bundle (1 sumber valid)
-      trapRiskLevel: 'MENUNGGU',
-      quickTag: item.fixture.status.long
-    }));
-    setCache(cacheKey, { fixtures }, 90_000);
-    res.json({ fixtures });
-  } catch (err) {
-    res.status(502).json({ error: 'Gagal menghubungi API sepak bola', detail: err.message });
-  }
+app.get("/api/health", (req, res) => {
+  res.json({
+    ok: true,
+    provider: "sportming",
+    hasKey: Boolean(API_KEY),
+    baseUrl: BASE_URL,
+    fixturesPath: FIXTURES_PATH,
+    timestamp: new Date().toISOString(),
+  });
 });
 
-// Bundle lengkap pertandingan: Validator 1 sumber Starting XI Resmi + Odds + Opening Snapshot
-app.get('/api/match/:id/bundle', authGuard, async (req, res) => {
-  const matchId = req.params.id;
-  const cacheKey = `bundle:${matchId}`;
-  const cached = getCache(cacheKey);
-  if (cached) return res.json(cached);
+app.get("/api/fixtures", async (req, res) => {
+  const date =
+    String(req.query.date || "").trim() ||
+    new Date().toISOString().slice(0, 10);
+
+  if (!API_KEY) {
+    return res.status(400).json({
+      ok: false,
+      error: "MISSING_API_KEY",
+      message: "Set SPORTMING_API_KEY di Railway Variables.",
+      fixtures: [],
+    });
+  }
+
+  const url = new URL(`${BASE_URL}${FIXTURES_PATH.startsWith("/") ? "" : "/"}${FIXTURES_PATH}`);
+  url.searchParams.set("date", date);
 
   try {
-    // 1. Cek Starting XI Resmi (cukup 1 sumber valid: API-Football /lineups)
-    const luRes = await fetch(`https://v3.football.api-sports.io/fixtures/lineups?fixture=${encodeURIComponent(matchId)}`, {
-      headers: { 'x-apisports-key': process.env.API_FOOTBALL_KEY || '' }
+    const response = await fetch(url.toString(), {
+      method: "GET",
+      headers: buildAuthHeaders(),
     });
-    const luJson = await luRes.json();
-    const lineups = luJson.response || [];
-    const hasOfficialXI = lineups.length >= 2 && (lineups[0].startXI || []).length === 11;
 
-    if (!hasOfficialXI) {
-      return res.json({
-        id: matchId,
-        lineupStatus: 'PENDING',
-        message: 'DITUNDA — Starting XI Resmi Belum Rilis'
+    const text = await response.text();
+    let json = null;
+    try {
+      json = JSON.parse(text);
+    } catch {
+      json = text;
+    }
+
+    if (!response.ok) {
+      console.error("[sportming error]", response.status, text.slice(0, 500));
+      return res.status(response.status).json({
+        ok: false,
+        error: "UPSTREAM_ERROR",
+        upstreamStatus: response.status,
+        url: url.toString(),
+        detail: typeof json === "string" ? json.slice(0, 300) : json,
+        fixtures: [],
       });
     }
 
-    // 2. Di sini gabungkan statistik xG (non-FBref) & odds HDP/O/U dari The Odds API v4
-    //    lalu simpan snapshot pertama ke opening_odds.json agar perbandingan RLM otomatis:
-    const currentMarket = { capturedAt: new Date().toISOString(), markets: [] };
-    const opening = saveOpeningSnapshot(matchId, currentMarket);
+    const rawList = extractList(json);
+    const fixtures = rawList.map(normalizeFixture);
 
-    const bundle = {
-      id: matchId,
-      lineupStatus: 'OFFICIAL',
-      lineupSource: 'API-Football v3 (1 Sumber Valid)',
-      lineupReleasedIso: new Date().toISOString(),
-      openingSnapshot: opening,
-      // Lengkapi field sesuai Kontrak JSON tab sebelah
-      homeXI: { formation: lineups[0].formation, players: lineups[0].startXI.map(p => p.player.name) },
-      awayXI: { formation: lineups[1].formation, players: lineups[1].startXI.map(p => p.player.name) }
-    };
-    setCache(cacheKey, bundle, 60_000);
-    res.json(bundle);
+    return res.json({
+      ok: true,
+      date,
+      count: fixtures.length,
+      fixtures,
+    });
   } catch (err) {
-    res.status(502).json({ error: 'Gagal menyusun bundle pertandingan', detail: err.message });
+    console.error("[fetch failed]", err);
+    return res.status(502).json({
+      ok: false,
+      error: "FETCH_FAILED",
+      message: err?.message || "Gagal menghubungi sportming",
+      url: url.toString(),
+      fixtures: [],
+    });
   }
 });
 
-app.listen(PORT, () => console.log(`PitchQuant Backend berjalan di port ${PORT}`));
+app.listen(PORT, "0.0.0.0", () => {
+  console.log(`PitchQuant backend listening on port ${PORT}`);
+});
